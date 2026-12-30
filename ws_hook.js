@@ -1,4 +1,297 @@
-/* خطّاف جواكر + بوت 400 عالي الأداء (v0.26)
+/* نواة بناكل مُضمّنة (window.Banakil) — المصدر brain/banakil.js */
+/* banakil.js — نواة عقل البناكل للتطبيق (مرحلة 1).
+ * منقولة من محرّك المستخدم المؤكَّد (jawaker_client/banakil) بالترميز الصحيح:
+ *   0..51 الرزمة الأولى | 52,53 الجوكران | 54..105 الرزمة الثانية (على v-54)
+ *   rank = base%13 (0=2…12=A) | suit = base//13 (0♠ 1♥ 2♦ 3♣)
+ * الحركات تُرسل بـ id الورقة لا قيمتها. تنزيلات الطاولة: stack_ontable_<seat*100+n>.
+ * تكشف النوع (فردي/شراكة) وتبني رؤية، وتقرّر حركة. السياسة الكاملة في مرحلة 2.
+ * تُعلن window.Banakil؛ تُدمَج في ws_hook.js لاحقاً (مبدّل 400 ↔ بناكل).
+ */
+(function (window) {
+  "use strict";
+  var RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"];
+  var SUITS = ["\u2660", "\u2665", "\u2666", "\u2663"];   // ♠♥♦♣
+  var TWO = 0, THREE = 1, ACE = 12, MAX_RUN = 12;
+  var GO_OUT_BONUS = 20;
+
+  // ───────── الأوراق ─────────
+  function isJoker(v) { return v === 52 || v === 53; }
+  function baseOf(v) { return (v < 0) ? -1 : (isJoker(v) ? -1 : (v < 52 ? v : v - 54)); }
+  function rank(v) { var b = baseOf(v); return b < 0 ? -1 : b % 13; }
+  function suit(v) { var b = baseOf(v); return b < 0 ? -1 : (b / 13) | 0; }
+  function isTwo(v) { return rank(v) === TWO; }
+  function isWild(v) { return isJoker(v) || isTwo(v); }
+  function runPos(v) { return rank(v) - 1; }               // 3=0 … A=11 (الآص عالٍ، الـ2 ليست طبيعية)
+  function points(v) {
+    if (isJoker(v)) return 4;
+    var r = rank(v);
+    if (r === TWO) return 2; if (r === ACE) return 1;
+    return r <= 4 ? 0.5 : 1;                                // 3..6 = ½ ، 7..K = 1
+  }
+  function name(v) {
+    if (v == null || v < 0) return "??";
+    return isJoker(v) ? "JK" : RANKS[rank(v)] + SUITS[suit(v)];
+  }
+  function names(cs) { return cs.length ? cs.map(name).join(" ") : "\u2014"; }
+  function handPoints(cs) { var s = 0; for (var i = 0; i < cs.length; i++) if (cs[i] >= 0) s += points(cs[i]); return s; }
+  function meldPoints(cs) { var s = 0; for (var i = 0; i < cs.length; i++) s += points(cs[i]); return s; }
+
+  // ───────── صحة التنزيلات ─────────
+  function isRun(cards) {
+    if (cards.length < 3 || cards.length > MAX_RUN) return false;
+    var nat = [], jk = 0, tw = 0, i;
+    for (i = 0; i < cards.length; i++) {
+      if (isJoker(cards[i])) jk++;
+      else if (isTwo(cards[i])) tw++;
+      else nat.push(cards[i]);
+    }
+    if (jk > 1 || tw > 1 || !nat.length || nat.length + jk + tw < 3) return false;
+    var s0 = suit(nat[0]);
+    for (i = 1; i < nat.length; i++) if (suit(nat[i]) !== s0) return false;
+    var pos = nat.map(runPos).sort(function (a, b) { return a - b; });
+    for (i = 1; i < pos.length; i++) if (pos[i] === pos[i - 1]) return false;
+    var span = pos[pos.length - 1] - pos[0] + 1, gaps = span - pos.length, wilds = jk + tw;
+    if (gaps > wilds) return false;
+    return span + (wilds - gaps) <= MAX_RUN;
+  }
+  function isSet(cards) {
+    if (cards.length < 3 || cards.length > 4) return false;
+    var nat = [], i;
+    for (i = 0; i < cards.length; i++) { if (isTwo(cards[i])) return false; if (!isJoker(cards[i])) nat.push(cards[i]); }
+    if (cards.length - nat.length > 1 || nat.length < 2) return false;
+    var r = rank(nat[0]);
+    if (r !== THREE && r !== ACE) return false;
+    var suits = {};
+    for (i = 0; i < nat.length; i++) { if (rank(nat[i]) !== r) return false; suits[suit(nat[i])] = 1; }
+    return Object.keys(suits).length === nat.length;
+  }
+  function isMeld(cs) { return isRun(cs) || isSet(cs); }
+  function canAdd(meld, card) { return isMeld(meld.concat([card])); }
+
+  // استرداد الجوكر: هل تضع card مكان جوكر في هذه التنزيلة؟ يعيد التنزيلة الجديدة أو null.
+  function positions(seq) {
+    var nat = [];
+    for (var k = 0; k < seq.length; k++) if (!isWild(seq[k])) nat.push([k, runPos(seq[k])]);
+    if (!nat.length) return null;
+    var step = (nat.length >= 2 && nat[nat.length - 1][1] < nat[0][1]) ? -1 : 1;
+    var k0 = nat[0][0], p0 = nat[0][1], pos = [];
+    for (var j = 0; j < seq.length; j++) pos.push(p0 + (j - k0) * step);
+    for (j = 0; j < seq.length; j++) if (!isWild(seq[j]) && runPos(seq[j]) !== pos[j]) return null;
+    return pos;
+  }
+  function jokerSwap(meld, card) {
+    var hasJ = meld.some(isJoker);
+    if (!hasJ || isJoker(card)) return null;
+    var jIdx = -1; for (var k = 0; k < meld.length; k++) if (isJoker(meld[k])) { jIdx = k; break; }
+    var neo = meld.slice(); neo[jIdx] = card;
+    if (isSet(meld)) { if (isTwo(card)) return null; return isSet(neo) ? neo : null; }
+    var pos = positions(meld); if (!pos) return null;
+    if (isTwo(card)) {
+      var atEnd = jIdx === 0 || jIdx === meld.length - 1;
+      return (atEnd && isRun(neo) && positions(neo)) ? neo : null;
+    }
+    var firstNat = null; for (k = 0; k < meld.length; k++) if (!isWild(meld[k])) { firstNat = meld[k]; break; }
+    if (suit(card) === suit(firstNat) && runPos(card) === pos[jIdx]) return isRun(neo) ? neo : null;
+    return null;
+  }
+  // منع حشر الجوكر: إضافة card لا تجعل جوكراً محشوراً بين ورقتين
+  function addKeepsJokerFree(meld, card) {
+    var neo = meld.concat([card]);
+    if (!isRun(neo)) return false;
+    if (!neo.some(isJoker)) return true;
+    // رتّب ثم تأكّد أن الجوكر في طرف
+    var ord = orderRun(neo), ji = ord.findIndex(isJoker);
+    return ji === 0 || ji === ord.length - 1 || !ord.some(isJoker);
+  }
+  function orderRun(cards) {
+    var nat = cards.filter(function (c) { return !isWild(c); }).sort(function (a, b) { return runPos(a) - runPos(b); });
+    var wilds = cards.filter(isJoker).concat(cards.filter(isTwo));
+    function lastPos(seq) { for (var k = seq.length - 1; k >= 0; k--) if (!isWild(seq[k])) return runPos(seq[k]) + (seq.length - 1 - k); return -1; }
+    var out = [nat[0]];
+    for (var i = 1; i < nat.length; i++) {
+      var gap = runPos(nat[i]) - lastPos(out) - 1;
+      for (var g = 0; g < gap; g++) out.push(wilds.pop());
+      out.push(nat[i]);
+    }
+    while (wilds.length) { if (lastPos(out) < MAX_RUN - 1) out.push(wilds.pop()); else out.unshift(wilds.pop()); }
+    return out;
+  }
+
+  // ───────── أفضل تقسيم لليد (نقل hand.py) ─────────
+  // مرشّح: أوراق طبيعية (فهارس) + عدد الجوكرات/الـ2 المطلوبة.
+  function candidates(hand) {
+    var jokers = [], twos = [], i, v;
+    for (i = 0; i < hand.length; i++) { v = hand[i]; if (isJoker(v)) jokers.push(i); else if (isTwo(v)) twos.push(i); }
+    var nj = jokers.length, nt = twos.length, out = {};
+    function add(nat, j, t) { out[nat.join(",") + "|" + j + "|" + t] = { nat: nat, jokers: j, twos: t }; }
+    function okRun(nat, j, t) {
+      var s = nat.map(function (x) { return hand[x]; })
+        .concat(jokers.slice(0, j).map(function (x) { return hand[x]; }))
+        .concat(twos.slice(0, t).map(function (x) { return hand[x]; }));
+      return isRun(s);
+    }
+    // سلاسل
+    for (var su = 0; su < 4; su++) {
+      var byPos = {};
+      for (i = 0; i < hand.length; i++) { v = hand[i]; if (!isWild(v) && suit(v) === su) (byPos[runPos(v)] || (byPos[runPos(v)] = [])).push(i); }
+      if (Object.keys(byPos).length < 2) continue;
+      for (var a = 0; a < 12; a++) for (var b = a + 2; b < 12; b++) {
+        var present = []; for (var p = a; p <= b; p++) if (byPos[p]) present.push(p);
+        if (present.length < 2) continue;
+        var missing = (b - a + 1) - present.length, fills;
+        if (missing === 0) fills = [[0, 0]];
+        else if (missing === 1) fills = [[1, 0], [0, 1]].filter(function (f) { return f[0] <= nj && f[1] <= nt; });
+        else if (missing === 2) fills = (nj && nt) ? [[1, 1]] : [];
+        else continue;
+        for (var copy = 0; copy < 2; copy++) {
+          if (copy === 1 && present.every(function (q) { return byPos[q].length === 1; })) continue;
+          var nat = present.map(function (q) { return byPos[q][Math.min(copy, byPos[q].length - 1)]; }).sort(function (x, y) { return x - y; });
+          for (var fi = 0; fi < fills.length; fi++) if (okRun(nat, fills[fi][0], fills[fi][1])) add(nat, fills[fi][0], fills[fi][1]);
+        }
+      }
+    }
+    // ورقة واحدة + جوكر + 2
+    if (nj && nt) { var seen = {}; for (i = 0; i < hand.length; i++) { v = hand[i]; if (isWild(v) || seen[baseOf(v)]) continue; seen[baseOf(v)] = 1; if (okRun([i], 1, 1)) add([i], 1, 1); } }
+    // مجموعات (ثلاثات/آصات)
+    [THREE, ACE].forEach(function (r) {
+      var bySuit = {};
+      for (i = 0; i < hand.length; i++) { v = hand[i]; if (!isWild(v) && rank(v) === r) (bySuit[suit(v)] || (bySuit[suit(v)] = [])).push(i); }
+      var suits = Object.keys(bySuit).map(Number);
+      function combos(arr, k) { var res = []; (function go(st, cur) { if (cur.length === k) { res.push(cur.slice()); return; } for (var x = st; x < arr.length; x++) { cur.push(arr[x]); go(x + 1, cur); cur.pop(); } })(0, []); return res; }
+      [2, 3, 4].forEach(function (k) {
+        combos(suits, k).forEach(function (combo) {
+          for (var copy = 0; copy < 2; copy++) {
+            var nat = combo.map(function (x) { return bySuit[x][Math.min(copy, bySuit[x].length - 1)]; }).sort(function (p, q) { return p - q; });
+            var jset = nj ? [0, 1] : [0];
+            jset.forEach(function (j) { var s = nat.map(function (x) { return hand[x]; }).concat(jokers.slice(0, j).map(function (x) { return hand[x]; })); if (isSet(s)) add(nat, j, 0); });
+          }
+        });
+      });
+    });
+    return Object.keys(out).map(function (k) { return out[k]; });
+  }
+
+  function bestPartition(hand, cands) {
+    cands = cands || candidates(hand);
+    var jokers = [], twos = [], i;
+    for (i = 0; i < hand.length; i++) { if (isJoker(hand[i])) jokers.push(i); else if (isTwo(hand[i])) twos.push(i); }
+    var memo = {};
+    function search(usedMask, jLeft, tLeft, idx) {
+      // أعِد {pts, chosen:[cand...]} الأمثل من المرشّحات بدءاً من idx
+      var key = usedMask + "|" + jLeft + "|" + tLeft + "|" + idx;
+      if (memo[key]) return memo[key];
+      var best = { pts: 0, chosen: [] };
+      for (var c = idx; c < cands.length; c++) {
+        var cd = cands[c];
+        if (cd.jokers > jLeft || cd.twos > tLeft) continue;
+        var ok = true, m = 0;
+        for (var n = 0; n < cd.nat.length; n++) { if (usedMask & (1 << cd.nat[n])) { ok = false; break; } m |= (1 << cd.nat[n]); }
+        if (!ok) continue;
+        var sub = search(usedMask | m, jLeft - cd.jokers, tLeft - cd.twos, c + 1);
+        var pts = sub.pts + meldPtsOf(cd);
+        if (pts > best.pts) best = { pts: pts, chosen: [cd].concat(sub.chosen) };
+      }
+      memo[key] = best; return best;
+    }
+    function meldPtsOf(cd) {
+      var s = 0, n; for (n = 0; n < cd.nat.length; n++) s += points(hand[cd.nat[n]]);
+      s += cd.jokers * 4 + cd.twos * 2; return s;
+    }
+    if (hand.length > 30) return greedy(hand, cands);       // أمان للأيدي الكبيرة جداً
+    var res = search(0, jokers.length, twos.length, 0);
+    return assign(hand, res.chosen);
+  }
+  function greedy(hand, cands) {
+    cands = cands.slice().sort(function (a, b) { return (b.nat.length + b.jokers + b.twos) - (a.nat.length + a.jokers + a.twos); });
+    var used = {}, jk = [], tw = [], i;
+    for (i = 0; i < hand.length; i++) { if (isJoker(hand[i])) jk.push(i); else if (isTwo(hand[i])) tw.push(i); }
+    var chosen = [];
+    cands.forEach(function (cd) {
+      if (cd.jokers > jk.length || cd.twos > tw.length) return;
+      if (cd.nat.some(function (x) { return used[x]; })) return;
+      cd.nat.forEach(function (x) { used[x] = 1; }); for (i = 0; i < cd.jokers; i++) jk.pop(); for (i = 0; i < cd.twos; i++) tw.pop();
+      chosen.push(cd);
+    });
+    return assign(hand, chosen);
+  }
+  function assign(hand, chosen) {
+    var jk = [], tw = [], i;
+    for (i = 0; i < hand.length; i++) { if (isJoker(hand[i])) jk.push(i); else if (isTwo(hand[i])) tw.push(i); }
+    var melds = [], usedIdx = {};
+    chosen.forEach(function (cd) {
+      var m = cd.nat.slice();
+      for (i = 0; i < cd.jokers; i++) m.push(jk.pop());
+      for (i = 0; i < cd.twos; i++) m.push(tw.pop());
+      m.forEach(function (x) { usedIdx[x] = 1; });
+      melds.push(m);
+    });
+    var dead = []; for (i = 0; i < hand.length; i++) if (!usedIdx[i]) dead.push(i);
+    var pts = 0; melds.forEach(function (m) { m.forEach(function (x) { pts += points(hand[x]); }); });
+    return { melds: melds, points: pts, deadwood: dead, values: function () { return melds.map(function (m) { return m.map(function (x) { return hand[x]; }); }); } };
+  }
+
+  // ───────── كشف النوع والمقاعد ─────────
+  function detectMode(S) {
+    var n = (S && (S.num_players || (S.only_players && S.only_players.length) ||
+      (S.competition_replay_options && S.competition_replay_options.num_seats))) || null;
+    return n === 4 ? "team" : "solo";
+  }
+  function partnerOf(seat) { return (seat + 2) % 4; }
+  function teamOf(seat) { return seat % 2; }
+
+  // ───────── قارئ الطاولة من hs.stacks ─────────
+  function stackVals(S, nm) { var s = (S.hs && S.hs.stacks && S.hs.stacks[nm]) || {}; return (s.contains || []).map(function (c) { return c.val; }); }
+  function stackIds(S, nm) { var s = (S.hs && S.hs.stacks && S.hs.stacks[nm]) || {}; return (s.contains || []).map(function (c) { return [c.val, c.id]; }); }
+  function meldsBySeat(S) {
+    var out = {}, st = (S.hs && S.hs.stacks) || {};
+    Object.keys(st).forEach(function (k) {
+      if (k.indexOf("stack_ontable_") !== 0) return;
+      var n = parseInt(k.slice("stack_ontable_".length), 10);
+      var owner = n >= 100 ? (n / 100 | 0) : 0;            // 0..99 ← مقعد0، 100.. ← مقعد1/2/3
+      (out[owner] || (out[owner] = [])).push((st[k].contains || []).map(function (c) { return c.val; }));
+    });
+    return out;
+  }
+  function counts(S) {
+    var out = {}; for (var s = 0; s < 4; s++) { var st = (S.hs && S.hs.stacks && S.hs.stacks["stack_p_" + s]); if (st) out[s] = (st.contains || []).length; }
+    return out;
+  }
+  // id ↔ val في يدي (الحركات تُرسل بالـ id)
+  function idOf(S, me, targetVal) {
+    var h = stackIds(S, "stack_p_" + me);
+    for (var i = 0; i < h.length; i++) if (h[i][0] === targetVal) return h[i][1];
+    return null;
+  }
+
+  // ───────── بواعث الحركات (البروتوكول المؤكَّد) ─────────
+  function sendTakeDeck() { return { stack: "stack_deck", action: "take_card" }; }
+  function sendTakeFire(id) { return { card: id, action: "take_from_tf" }; }
+  function sendGoDown(groupsOfIds) { return { groups: groupsOfIds, action: "go_down" }; }
+  function sendAddToOntable(id, me, ontableName, cardIndex) { return { card: id, from_name: "stack_p_" + me, to_name: ontableName, card_index: cardIndex, action: "add_to_ontable" }; }
+  function sendDiscard(id, me) { return { card: id, from_name: "stack_p_" + me, to_name: "stack_table_fire", action: "move" }; }
+
+  window.Banakil = {
+    // أوراق
+    isJoker: isJoker, baseOf: baseOf, rank: rank, suit: suit, isTwo: isTwo, isWild: isWild,
+    runPos: runPos, points: points, name: name, names: names, handPoints: handPoints, meldPoints: meldPoints,
+    // قواعد
+    isRun: isRun, isSet: isSet, isMeld: isMeld, canAdd: canAdd, jokerSwap: jokerSwap,
+    addKeepsJokerFree: addKeepsJokerFree, orderRun: orderRun,
+    // تقسيم
+    candidates: candidates, bestPartition: bestPartition,
+    // طاولة
+    detectMode: detectMode, partnerOf: partnerOf, teamOf: teamOf,
+    stackVals: stackVals, stackIds: stackIds, meldsBySeat: meldsBySeat, counts: counts, idOf: idOf,
+    // بروتوكول
+    sendTakeDeck: sendTakeDeck, sendTakeFire: sendTakeFire, sendGoDown: sendGoDown,
+    sendAddToOntable: sendAddToOntable, sendDiscard: sendDiscard,
+    GO_OUT_BONUS: GO_OUT_BONUS
+  };
+  if (typeof module !== "undefined" && module.exports) module.exports = window.Banakil;
+})(typeof window !== "undefined" ? window : (this.window = this));
+
+
+/* خطّاف جواكر + بوت 400 + بناكل (v0.27)
    - التقاط كل الإطارات (IN/OUT) كما قبل.
    - عقل لعب قوي منقول حرفياً من play_engine (يكسب 100% من الأكلات القابلة للكسب).
    - مزايدة آلية من bid_engine (جدول احتمالات من 7392 يد حقيقية) → يلعب وحده تماماً.
@@ -669,6 +962,10 @@
     var hs = J.S.hs || {};
     var me = J.me;
     if (me == null || hs.player_turn !== me) return;
+    if (isBanakilGame()) {
+      try { banakilDecide(); } catch (e) { if (window.AndroidBridge) AndroidBridge.onFrame("ERR", "bk " + e); }
+      return;
+    }
     var hand = myHand();
     if (!hand.length) return;
 
@@ -802,7 +1099,7 @@
       for (var k in st) {
         if (k.indexOf("stack_p_") !== 0) continue;
         var cc = (st[k] && st[k].contains) || [];
-        for (var j = 0; j < cc.length; j++) if (cc[j] >= 0) { J.me = parseInt(k.split("_").pop(), 10); return; }
+        for (var j = 0; j < cc.length; j++) { var vv = (cc[j] && typeof cc[j] === "object") ? cc[j].val : cc[j]; if (vv >= 0) { J.me = parseInt(k.split("_").pop(), 10); return; } }
       }
     } catch (e) {}
   }
@@ -990,4 +1287,44 @@
     if (window.AndroidBridge) AndroidBridge.onFrame("INFO", "ws hook+engine installed @ " + location.href);
     try { pushAcct(); } catch (ep) {}
   } catch (e) { if (window.AndroidBridge) AndroidBridge.onFrame("ERR", "" + e); }
+  /* ===================== بناكل: كشف + قرار (مبدئياً وضع توصية) ===================== */
+  function isBanakilGame() {
+    var ch = (J.S && (J.S.current_hand || J.S.module || "")) + "";
+    if (ch.indexOf("Banakil") >= 0) return true;
+    var cro = (J.S && J.S.competition_replay_options) || {};
+    return cro.game_module === "Banakil";
+  }
+  function banakilDecide() {
+    var B = window.Banakil; if (!B) { if (window.AndroidBridge) AndroidBridge.onFrame("ERR", "bk core missing"); return; }
+    var S = J.S, hs = S.hs || {}, me = J.me;
+    if (me == null || hs.player_turn !== me || S.state !== "in_hand") return;
+    var myIds = B.stackIds(S, "stack_p_" + me);
+    var handVals = myIds.map(function (x) { return x[0]; }).filter(function (v) { return v >= 0; });
+    if (!handVals.length) return;
+    var key = S.id + "|bk|" + me + "|" + handVals.slice().sort(function (a, b) { return a - b; }).join(",");
+    if (J.bkKey === key) return; J.bkKey = key;                 // لا نكرّر نفس الموقف
+
+    var mode = B.detectMode(S);
+    var part = B.bestPartition(handVals);
+    function idsFor(vals) { var used = {}, out = []; vals.forEach(function (v) { for (var i = 0; i < myIds.length; i++) if (!used[i] && myIds[i][0] === v) { used[i] = 1; out.push(myIds[i][1]); break; } }); return out; }
+    var meldVals = part.values(), groups = meldVals.map(idsFor);
+    var dead = part.deadwood.map(function (i) { return handVals[i]; });
+    var disc = dead.filter(function (v) { return !B.isWild(v); }).sort(function (a, b) { return B.points(b) - B.points(a); })[0];
+    var discId = null; if (disc != null) for (var i = 0; i < myIds.length; i++) if (myIds[i][0] === disc) { discId = myIds[i][1]; break; }
+
+    var plan = {
+      mode: mode, seat: me,
+      hand: handVals.map(B.name),
+      go_down: meldVals.map(B.names),
+      go_down_ids: groups,
+      discard: disc != null ? B.name(disc) : null, discard_id: discId
+    };
+    if (window.AndroidBridge) AndroidBridge.onFrame("BOTBK", JSON.stringify(plan));
+
+    // وضع الإرسال (يُفعَّل لاحقاً بعد معاينة السجلّات): J.bkSend = true
+    if (J.bkSend) {
+      // تسلسل الدور: سحب ← نزول ← رمي (مرحلة لاحقة بعد تأكيد منطق الأطوار على اللوج الحقيقي)
+    }
+  }
+
 })();
